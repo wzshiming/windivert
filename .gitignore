@@ -8,6 +8,9 @@
 *.so
 *.dylib
 
+# The WinDivert DLLs mirrored from the release
+!embedded/*/WinDivert.dll
+
 # Test binary, built with `go test -c`
 *.test
 

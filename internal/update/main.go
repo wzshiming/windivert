@@ -1,0 +1,164 @@
+// Command update replaces embedded/ with the license, DLLs and drivers of a WinDivert release from
+// https://github.com/basil00/WinDivert/releases, mirroring the zip's top directory, and regenerates version.go, after
+// checking the release zip against a SHA-256. The release and SHA-256 are the flags of the //go:generate directive in
+// generate.go.
+//
+// It writes below the current directory, which is the module root when go generate runs it.
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"flag"
+	"fmt"
+	"go/format"
+	"io"
+	"log"
+	"maps"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+// mirrored are the files of the zip's WinDivert-<release>/ directory that embedded/ holds.
+var mirrored = []string{"LICENSE", "x64/WinDivert.dll", "x64/WinDivert64.sys", "x86/WinDivert.dll", "x86/WinDivert32.sys", "x86/WinDivert64.sys"}
+
+var (
+	// A release is a WinDivert version and the letter of its build, as in 2.2.2-A.
+	releasePattern = regexp.MustCompile(`^[0-9]+(\.[0-9]+){1,3}-[A-Z]$`)
+	sumPattern     = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+func main() {
+	release := flag.String("release", "", "WinDivert `release` to embed, such as 1.2.3-A")
+	sum := flag.String("sha256", "", "`SHA-256` of WinDivert-<release>.zip")
+	flag.Parse()
+	if !releasePattern.MatchString(*release) || !sumPattern.MatchString(*sum) || flag.NArg() != 0 {
+		flag.Usage()
+		os.Exit(2)
+	}
+	log.SetFlags(0)
+	if err := run(".", releaseURL(*release), *release, *sum); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// releaseVersion returns the WinDivert version of release, which is the release without its build letter.
+func releaseVersion(release string) string {
+	version, _, _ := strings.Cut(release, "-")
+	return version
+}
+
+// releaseURL returns where GitHub serves the zip of release.
+func releaseURL(release string) string {
+	return "https://github.com/basil00/WinDivert/releases/download/v" + releaseVersion(release) + "/WinDivert-" + release + ".zip"
+}
+
+// run downloads the release zip at url, checks it against sum and writes its files and version below root.
+func run(root, url, release, sum string) error {
+	data, err := download(url)
+	if err != nil {
+		return err
+	}
+	files, err := extract(data, release, sum)
+	if err != nil {
+		return fmt.Errorf("%s: %w", url, err)
+	}
+	if files["version.go"], err = versionFile(release); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(filepath.Join(root, "embedded")); err != nil {
+		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, files[name], 0o644); err != nil {
+			return err
+		}
+		fmt.Printf("%x  %s\n", sha256.Sum256(files[name]), name)
+	}
+	return nil
+}
+
+func download(url string) ([]byte, error) {
+	client := &http.Client{Timeout: 2 * time.Minute}
+	resp, err := client.Get(url)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %s: %s", url, resp.Status)
+	}
+	// A release is under 1 MiB; the limit only stops a runaway response.
+	return io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+}
+
+// extract checks that the zip data hashes to sum and that its VERSION file holds the version of release, and returns
+// the files to write, by slash-separated path below the module root.
+func extract(data []byte, release, sum string) (map[string][]byte, error) {
+	if got := sha256.Sum256(data); hex.EncodeToString(got[:]) != sum {
+		return nil, fmt.Errorf("SHA-256 is %x, want %s", got, sum)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, err
+	}
+	top := "WinDivert-" + release + "/"
+	want := make(map[string]string)
+	for _, name := range mirrored {
+		want[top+name] = "embedded/" + name
+	}
+	// The zip's VERSION file is read to check the release, not mirrored.
+	want[top+"VERSION"] = "VERSION"
+	files := make(map[string][]byte)
+	for _, f := range zr.File {
+		name, ok := want[f.Name]
+		if !ok {
+			continue
+		}
+		if files[name], err = readZipFile(f); err != nil {
+			return nil, fmt.Errorf("%s: %w", f.Name, err)
+		}
+		delete(want, f.Name)
+	}
+	if len(want) != 0 {
+		return nil, fmt.Errorf("missing %q", slices.Sorted(maps.Keys(want)))
+	}
+	if got, version := strings.TrimSpace(string(files["VERSION"])), releaseVersion(release); got != version {
+		return nil, fmt.Errorf("%sVERSION holds %q, want %q", top, got, version)
+	}
+	delete(files, "VERSION")
+	return files, nil
+}
+
+func readZipFile(f *zip.File) ([]byte, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(rc)
+}
+
+func versionFile(release string) ([]byte, error) {
+	return format.Source(fmt.Appendf(nil, `// Code generated by go run ./internal/update; DO NOT EDIT.
+
+package windivert
+
+// version is the version of the embedded WinDivert binaries, and release the build of it they are.
+const (
+	version = %q
+	release = %q
+)
+`, releaseVersion(release), release))
+}

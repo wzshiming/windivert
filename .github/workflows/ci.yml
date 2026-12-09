@@ -1,0 +1,101 @@
+name: CI
+
+# Every branch is built: the Windows jobs are the only place where the DLL and the driver really run.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: go (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, race: -race }
+          - { os: macos-latest, race: -race }
+          - { os: windows-latest, race: -race }
+          # Windows without WinDivert: the package builds and its functions say that it is unsupported. The race
+          # detector does not run there.
+          - { os: windows-11-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test ./... -count=1 ${{ matrix.race }}
+      - name: Build without cgo
+        shell: bash
+        run: CGO_ENABLED=0 go build ./...
+      # The package and its tests build everywhere, with WinDivert or without.
+      - name: Cross-compile for every Windows architecture and for platforms without WinDivert
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          for target in windows/386 windows/amd64 windows/arm64 linux/arm64 darwin/amd64 freebsd/amd64 js/wasm; do
+            echo "$target"
+            CGO_ENABLED=0 GOOS=${target%/*} GOARCH=${target#*/} go build ./...
+            GOOS=${target%/*} GOARCH=${target#*/} go vet ./...
+          done
+
+  binaries:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Regenerate the binaries from the WinDivert release
+        run: go generate ./...
+      - name: Check the committed files are the release's
+        run: |
+          git status --porcelain
+          git diff --stat --exit-code
+          test -z "$(git status --porcelain)"
+
+  # Each DLL runs with its driver: natively, and under WOW64 with the 64-bit driver the 386 build carries.
+  e2e:
+    name: e2e (${{ matrix.goarch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goarch: amd64, race: -race }
+          - { goarch: '386' }
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      GOARCH: ${{ matrix.goarch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test
+        shell: bash
+        run: go test ./... -count=1 ${{ matrix.race }}
+      - name: Build the e2e test binary
+        shell: bash
+        run: go test -c ${{ matrix.race }} -o "$RUNNER_TEMP/windivert-e2e.test.exe" .
+      # The run fails unless the tests report PASS, so a test skipped by mistake cannot go unnoticed.
+      - name: E2E
+        shell: bash
+        run: |
+          WINDIVERT_E2E=1 "$RUNNER_TEMP/windivert-e2e.test.exe" -test.v -test.run '^TestE2E' -test.timeout 5m | tee "$RUNNER_TEMP/windivert-e2e.log"
+          if grep -F -- "--- SKIP: TestE2E" "$RUNNER_TEMP/windivert-e2e.log"; then echo "an end-to-end test was skipped"; exit 1; fi
+          grep -qF -- "--- PASS: TestE2ECaptureAndReinject (" "$RUNNER_TEMP/windivert-e2e.log" || { echo "TestE2ECaptureAndReinject did not pass"; exit 1; }
+      - name: Driver state
+        if: failure()
+        shell: powershell
+        run: |
+          sc.exe query WinDivert
+          Get-ChildItem $env:TEMP -Filter 'windivert-*' -Recurse -ErrorAction SilentlyContinue | Format-Table -AutoSize FullName, Length
+          Get-WinEvent -LogName System -MaxEvents 40 -ErrorAction SilentlyContinue | Format-List TimeCreated, ProviderName, Id, Message
+          Get-WinEvent -LogName 'Microsoft-Windows-CodeIntegrity/Operational' -MaxEvents 20 -ErrorAction SilentlyContinue | Format-List TimeCreated, Id, Message
+          exit 0
